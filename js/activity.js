@@ -5,6 +5,12 @@ const colornone = "#ccc";
 // define colors for airlines, you can expand this as needed, WN is Southwest, B6 is JetBlue
 const airlineColor = { WN: "orange", B6: "steelblue" };
 
+const defaultLinkStroke = "#ccc";
+const defaultNodeColor = "#555";
+const activeNodeColor = "#111";
+const incomingColor = "#1f77b4";
+const outgoingColor = "#d62728";
+
 // create options from selector that allows us to view all airlines or filter by a specific airline
 const airlines = ["all", ...new Set(dataFile.map(d => d.Airline))];
 
@@ -28,8 +34,8 @@ function bilink(root) {
     for (const d of root.leaves()) {
         d.incoming = [];
         d.outgoing = d.data.destinations
-            .map(({ target, airline, targetRegion }) => [d, map.get(`root/${targetRegion}/${target}`), airline]) // look up the target node in the map using the generated id e.g. root/US-Northeast/JFK
-            .filter(([, target]) => target !== undefined); 
+            .map(({ target, airline, targetRegion }) => [d, map.get(`root/${targetRegion}/${target}`), airline])
+            .filter(([, target]) => target !== undefined);
     }
 
     for (const d of root.leaves()) {
@@ -46,7 +52,151 @@ function id(node) {
     return `${node.parent ? id(node.parent) + "/" : ""}${node.data.name}`;
 }
 
-//rebuild hierarchy data and redraw chart on selection change
+function getTooltip() {
+    let tooltip = d3.select("body").select(".route-tooltip");
+
+    if (tooltip.empty()) {
+        tooltip = d3.select("body")
+            .append("div")
+            .attr("class", "route-tooltip")
+            .style("position", "absolute")
+            .style("pointer-events", "none")
+            .style("background", "rgba(255,255,255,0.97)")
+            .style("border", "1px solid #ccc")
+            .style("border-radius", "6px")
+            .style("padding", "10px 12px")
+            .style("font", "12px sans-serif")
+            .style("line-height", "1.4")
+            .style("box-shadow", "0 2px 10px rgba(0,0,0,0.12)")
+            .style("visibility", "hidden");
+    }
+
+    return tooltip;
+}
+
+// adapt chart visualization code from
+// https://observablehq.com/@d3/hierarchical-edge-bundling
+function createChart(data) {
+    const width = 954;
+    const radius = width / 2;
+    const innerRadius = radius - 120;
+
+    const root = bilink(
+        d3.hierarchy(data)
+            .sort((a, b) => d3.ascending(a.data.name, b.data.name))
+            .sum(d => d.children ? 0 : 1)
+    );
+
+    d3.cluster()
+        .size([2 * Math.PI, innerRadius])(root);
+
+    const line = d3.lineRadial()
+        .curve(d3.curveBundle.beta(0.85))
+        .radius(d => d.y)
+        .angle(d => d.x);
+
+    const tooltip = getTooltip();
+
+    const svg = d3.create("svg")
+        .attr("viewBox", [-width / 2, -width / 2, width, width])
+        .attr("width", width)
+        .attr("height", width)
+        .attr("style", "max-width: 100%; height: auto; font: 10px sans-serif;");
+
+    const link = svg.append("g")
+        .attr("fill", "none")
+        .attr("stroke", defaultLinkStroke)
+        .attr("stroke-opacity", 0.25)
+        .selectAll("path")
+        .data(root.leaves().flatMap(leaf => leaf.outgoing))
+        .join("path")
+        .attr("d", ([source, target]) => line(source.path(target)));
+
+    const node = svg.append("g")
+        .selectAll("text")
+        .data(root.leaves())
+        .join("text")
+        .attr("dy", "0.31em")
+        .attr("transform", d => `
+            rotate(${d.x * 180 / Math.PI - 90})
+            translate(${d.y + 8},0)
+            ${d.x >= Math.PI ? "rotate(180)" : ""}
+        `)
+        .attr("text-anchor", d => d.x < Math.PI ? "start" : "end")
+        .text(d => d.data.name)
+        .attr("fill", defaultNodeColor)
+        .style("cursor", "pointer")
+        .each(function (d) {
+            d.textElement = this;
+        })
+        .on("mouseenter", overed)
+        .on("mousemove", moved)
+        .on("mouseleave", outed);
+
+    function moved(event, d) {
+        tooltip
+            .style("visibility", "visible")
+            .html(`
+                <div><strong>Airport:</strong> ${d.data.name}</div>
+                <div><strong>Region:</strong> ${d.parent.data.name}</div>
+                <div><strong>Incoming routes:</strong> ${d.incoming.length}</div>
+                <div><strong>Outgoing routes:</strong> ${d.outgoing.length}</div>
+            `)
+            .style("left", `${event.pageX + 14}px`)
+            .style("top", `${event.pageY + 14}px`);
+    }
+
+    function overed(event, d) {
+        const connectedNodes = new Set([d]);
+        const connectedLinks = new Set();
+
+        for (const route of d.outgoing) {
+            connectedNodes.add(route[1]);
+            connectedLinks.add(route);
+        }
+
+        for (const route of d.incoming) {
+            connectedNodes.add(route[0]);
+            connectedLinks.add(route);
+        }
+
+        node
+            .attr("fill", n => connectedNodes.has(n) ? activeNodeColor : colornone)
+            .attr("font-weight", n => connectedNodes.has(n) ? "700" : null);
+
+        link
+            .attr("stroke", l => {
+                if (!connectedLinks.has(l)) return defaultLinkStroke;
+                return l[0] === d ? (airlineColor[l[2]] || outgoingColor) : incomingColor;
+            })
+            .attr("stroke-opacity", l => connectedLinks.has(l) ? 0.9 : 0.05)
+            .attr("stroke-width", l => connectedLinks.has(l) ? 2.2 : 1.2)
+            .raise();
+
+        d3.select(d.textElement)
+            .attr("fill", "black")
+            .attr("font-weight", "800");
+
+        moved(event, d);
+    }
+
+    function outed() {
+        node
+            .attr("fill", defaultNodeColor)
+            .attr("font-weight", null);
+
+        link
+            .attr("stroke", defaultLinkStroke)
+            .attr("stroke-opacity", 0.25)
+            .attr("stroke-width", 1.5);
+
+        tooltip.style("visibility", "hidden");
+    }
+
+    return svg.node();
+}
+
+// rebuild hierarchy data and redraw chart on selection change
 function draw(airlineFilter) {
 
     // filter data based on selection, if "all" is selected, use the entire dataset
@@ -64,7 +214,11 @@ function draw(airlineFilter) {
             name: region,
             children: Array.from(airports, ([airport, routes]) => ({
                 name: airport,
-                destinations: routes.map(r => ({ target: r["Destination airport"], airline: r.Airline, targetRegion: r["Destination region"] }))
+                destinations: routes.map(r => ({
+                    target: r["Destination airport"],
+                    airline: r.Airline,
+                    targetRegion: r["Destination region"]
+                }))
             }))
         }))
     };
